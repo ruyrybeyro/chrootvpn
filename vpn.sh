@@ -602,6 +602,116 @@ isCShellRunning()
    return $?
 }
 
+# Check if systemd-resolved is active and managing DNS
+isSystemdResolvedActive()
+{
+   # Check if systemd-resolved is running
+   if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+      # Check if /etc/resolv.conf points to systemd-resolved stub
+      if [[ -L /etc/resolv.conf ]] && readlink /etc/resolv.conf | grep -q "systemd/resolve"; then
+         return 0  # systemd-resolved is active
+      fi
+   fi
+   return 1  # systemd-resolved is not active
+}
+
+# Configure DNS for tunsnx interface in systemd-resolved
+configureSystemdResolvedDNS()
+{
+   local interface="$1"
+   shift
+   local dns_servers=("$@")
+   
+   if [[ ${#dns_servers[@]} -eq 0 ]]; then
+      echo "No DNS servers provided for systemd-resolved configuration" >&2
+      return 1
+   fi
+   
+   echo "Configuring systemd-resolved DNS for interface ${interface}" >&2
+   
+   # Use resolvectl to set DNS servers for the VPN interface
+   for dns in "${dns_servers[@]}"; do
+      echo "  Adding DNS server: ${dns}" >&2
+   done
+   
+   # Set DNS servers for the interface
+   resolvectl dns "${interface}" "${dns_servers[@]}" 2>/dev/null || \
+      systemd-resolve --interface="${interface}" --set-dns="${dns_servers[0]}" $(printf -- '--set-dns=%s ' "${dns_servers[@]:1}") 2>/dev/null
+   
+   # Set DNS domain (optional, but helps with DNS resolution priority)
+   resolvectl domain "${interface}" "~." 2>/dev/null || \
+      systemd-resolve --interface="${interface}" --set-domain="~." 2>/dev/null
+   
+   # Show current DNS configuration for verification
+   echo "Current DNS configuration for ${interface}:" >&2
+   resolvectl status "${interface}" 2>/dev/null || systemd-resolve --status "${interface}" 2>/dev/null
+   
+   return 0
+}
+
+# Clear DNS configuration for tunsnx interface in systemd-resolved
+clearSystemdResolvedDNS()
+{
+   local interface="$1"
+   
+   if isSystemdResolvedActive; then
+      echo "Clearing systemd-resolved DNS configuration for ${interface}" >&2
+      resolvectl revert "${interface}" 2>/dev/null || \
+         systemd-resolve --interface="${interface}" --revert 2>/dev/null
+   fi
+}
+
+# Monitor and update DNS when VPN connects
+monitorAndUpdateDNS()
+{
+   local max_attempts=30  # Wait up to 30 seconds
+   local attempt=0
+   local dns_servers=()
+   local interface="${TUNSNX}"
+   
+   echo "Monitoring for VPN DNS configuration..." >&2
+   
+   while [[ ${attempt} -lt ${max_attempts} ]]; do
+      # Check if tunsnx interface exists
+      if ip link show "${interface}" &>/dev/null; then
+         echo "VPN interface ${interface} detected" >&2
+         
+         # Wait a bit for DNS to be written to resolv.conf in chroot
+         sleep 2
+         
+         # Extract DNS servers from chroot's resolv.conf
+         if [[ -f "${CHROOT}/etc/resolv.conf" ]]; then
+            # Get nameserver entries, excluding comments and localhost
+            while IFS= read -r line; do
+               if [[ ${line} =~ ^nameserver[[:space:]]+([0-9.]+|[0-9a-fA-F:]+) ]]; then
+                  local dns="${BASH_REMATCH[1]}"
+                  # Skip localhost entries
+                  if [[ ${dns} != "127.0.0.1" && ${dns} != "127.0.0.53" && ${dns} != "::1" ]]; then
+                     dns_servers+=("${dns}")
+                  fi
+               fi
+            done < "${CHROOT}/etc/resolv.conf"
+            
+            # If we found DNS servers and systemd-resolved is active, configure it
+            if [[ ${#dns_servers[@]} -gt 0 ]] && isSystemdResolvedActive; then
+               echo "Found ${#dns_servers[@]} VPN DNS servers" >&2
+               configureSystemdResolvedDNS "${interface}" "${dns_servers[@]}"
+               return 0
+            elif [[ ${#dns_servers[@]} -gt 0 ]]; then
+               echo "Found DNS servers but systemd-resolved is not active" >&2
+               return 0
+            fi
+         fi
+      fi
+      
+      sleep 1
+      ((attempt++))
+   done
+   
+   echo "Timeout waiting for VPN DNS configuration" >&2
+   return 1
+}
+
 # no mount --fstab
 #mountChroot()
 #{
@@ -884,9 +994,15 @@ Split()
                die "error in SPLIT format. If working in a previous version, SPLIT behaviour changed"
                ;;
 
-         esac
-      done
-   fi
+          esac
+       done
+    fi
+    
+    # After modifying routes, also update DNS if systemd-resolved is active
+    if isSystemdResolvedActive; then
+       echo "Updating systemd-resolved DNS configuration after split tunnel setup..." >&2
+       monitorAndUpdateDNS
+    fi
 }
 
 
@@ -1224,6 +1340,14 @@ doStart()
       echo "If it does not work, launch ${SCRIPTNAME} in a terminal from the X11 console" >&2
       echo >&2
       echo "open browser at https://${VPN} to login/start  VPN" >&2
+      
+      # Start monitoring for VPN connection and configure systemd-resolved DNS if needed
+      if isSystemdResolvedActive; then
+         echo >&2
+         echo "systemd-resolved detected, will configure DNS when VPN connects..." >&2
+         # Run DNS monitoring in background
+         ( monitorAndUpdateDNS ) &
+      fi
    fi
 }
 
@@ -1246,6 +1370,9 @@ doDisconnect()
    # if snx/VPN up, disconnects
    pgrep snx > /dev/null && doChroot /usr/bin/snx -d
 
+   # Clear systemd-resolved DNS configuration for VPN interface
+   clearSystemdResolvedDNS "${TUNSNX}"
+
    # try to fix resolv.conf having VPN DNS servers 
    # after tearing down VPN connection
    fixDNS2
@@ -1257,6 +1384,9 @@ doStop()
 {
    # disconnects VPN
    doDisconnect
+
+   # Clear systemd-resolved DNS configuration for VPN interface (if still exists)
+   clearSystemdResolvedDNS "${TUNSNX}"
 
    # kills Checkpoint agent
    killCShell
@@ -2769,4 +2899,3 @@ main()
 
 # main stub will full arguments passing
 main "$@"
-
